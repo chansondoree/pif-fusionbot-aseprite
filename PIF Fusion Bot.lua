@@ -441,7 +441,11 @@ end
 
 -- ==== Dialogue ====
 
-local MAX_PAIRS_SHOWN = 30
+local LIST_ROW_HEIGHT = 18
+local LIST_VISIBLE_ROWS = 12
+local LIST_WIDTH = 300
+local SWATCH_SIZE = 14
+local SCROLLBAR_WIDTH = 8
 
 local function getStatus(count, controversialLimit, refusedLimit)
     if count > refusedLimit then
@@ -455,6 +459,123 @@ end
 local function hexToColor(hexCode)
     local rgb = M.HexCodeToRGB(hexCode)
     return Color{ r = rgb[1], g = rgb[2], b = rgb[3] }
+end
+
+-- Draws all similar pairs in a canvas that scrolls with the mouse wheel or
+-- by dragging the scrollbar. Left-click a swatch to set the foreground
+-- color, right-click to set the background color.
+function M.addPairList(dlg, pairs_list)
+    local rowCount = #pairs_list
+    local visibleRows = math.min(rowCount, LIST_VISIBLE_ROWS)
+    local height = visibleRows * LIST_ROW_HEIGHT
+    local maxScroll = (rowCount - visibleRows) * LIST_ROW_HEIGHT
+    local scrollY = 0
+    local dragging = false
+    local swatchColors = {}
+    for i, entry in ipairs(pairs_list) do
+        swatchColors[i] = { hexToColor(entry.colors[1]), hexToColor(entry.colors[2]) }
+    end
+
+    local function clampScroll(y)
+        return math.max(0, math.min(maxScroll, y))
+    end
+
+    local function thumbRect()
+        local thumbH = math.max(16, math.floor(height * visibleRows / rowCount))
+        local thumbY = 0
+        if maxScroll > 0 then
+            thumbY = math.floor((height - thumbH) * scrollY / maxScroll)
+        end
+        return thumbY, thumbH
+    end
+
+    local function scrollToMouse(mouseY)
+        local _, thumbH = thumbRect()
+        local track = height - thumbH
+        if track > 0 then
+            scrollY = clampScroll((mouseY - thumbH / 2) / track * maxScroll)
+        end
+    end
+
+    -- Returns row index and swatch index (1, 2 or nil) under the mouse
+    local function hitTest(x, y)
+        local row = math.floor((y + scrollY) / LIST_ROW_HEIGHT) + 1
+        if row < 1 or row > rowCount then return nil end
+        local swatchY = (row - 1) * LIST_ROW_HEIGHT - scrollY + (LIST_ROW_HEIGHT - SWATCH_SIZE) / 2
+        if y < swatchY or y >= swatchY + SWATCH_SIZE then return row, nil end
+        for s = 1, 2 do
+            local sx = 4 + (s - 1) * (SWATCH_SIZE + 2)
+            if x >= sx and x < sx + SWATCH_SIZE then return row, s end
+        end
+        return row, nil
+    end
+
+    dlg:canvas{
+        id = "pairList",
+        width = LIST_WIDTH,
+        height = height,
+        onpaint = function(ev)
+            local gc = ev.context
+            local textColor = app.theme.color.text
+            local first = math.floor(scrollY / LIST_ROW_HEIGHT) + 1
+            local last = math.min(rowCount, first + visibleRows)
+            for i = first, last do
+                local entry = pairs_list[i]
+                local y = math.floor((i - 1) * LIST_ROW_HEIGHT - scrollY)
+                local sy = y + math.floor((LIST_ROW_HEIGHT - SWATCH_SIZE) / 2)
+                for s = 1, 2 do
+                    local sx = 4 + (s - 1) * (SWATCH_SIZE + 2)
+                    gc.color = swatchColors[i][s]
+                    gc:fillRect(Rectangle(sx, sy, SWATCH_SIZE, SWATCH_SIZE))
+                    gc.color = textColor
+                    gc:strokeRect(Rectangle(sx, sy, SWATCH_SIZE, SWATCH_SIZE))
+                end
+                local text = string.format("%s %s   delta: %d",
+                    entry.colors[1], entry.colors[2],
+                    entry.delta[1], entry.delta[2], entry.delta[3])
+                local textH = gc:measureText(text).height
+                gc.color = textColor
+                gc:fillText(text, 4 + 2 * (SWATCH_SIZE + 2) + 6,
+                    y + math.floor((LIST_ROW_HEIGHT - textH) / 2))
+            end
+            if maxScroll > 0 then
+                local thumbY, thumbH = thumbRect()
+                gc.color = Color{ r = 128, g = 128, b = 128, a = 80 }
+                gc:fillRect(Rectangle(LIST_WIDTH - SCROLLBAR_WIDTH, 0, SCROLLBAR_WIDTH, height))
+                gc.color = Color{ r = 128, g = 128, b = 128, a = 220 }
+                gc:fillRect(Rectangle(LIST_WIDTH - SCROLLBAR_WIDTH, thumbY, SCROLLBAR_WIDTH, thumbH))
+            end
+        end,
+        onwheel = function(ev)
+            scrollY = clampScroll(scrollY + ev.deltaY * LIST_ROW_HEIGHT)
+            dlg:repaint()
+        end,
+        onmousedown = function(ev)
+            if maxScroll > 0 and ev.x >= LIST_WIDTH - SCROLLBAR_WIDTH then
+                dragging = true
+                scrollToMouse(ev.y)
+                dlg:repaint()
+                return
+            end
+            local row, s = hitTest(ev.x, ev.y)
+            if row and s then
+                if ev.button == MouseButton.RIGHT then
+                    app.bgColor = swatchColors[row][s]
+                else
+                    app.fgColor = swatchColors[row][s]
+                end
+            end
+        end,
+        onmousemove = function(ev)
+            if dragging then
+                scrollToMouse(ev.y)
+                dlg:repaint()
+            end
+        end,
+        onmouseup = function()
+            dragging = false
+        end,
+    }
 end
 
 function M.showSimilarityDialog()
@@ -476,24 +597,8 @@ function M.showSimilarityDialog()
     dlg:separator{ text = "Similar color pairs (click a swatch to pick it)" }
     if #similarColors == 0 then
         dlg:label{ text = "No similar colors found." }
-    end
-    for i, entry in ipairs(similarColors) do
-        if i > MAX_PAIRS_SHOWN then
-            dlg:label{ text = string.format("...and %d more", #similarColors - MAX_PAIRS_SHOWN) }
-            break
-        end
-        dlg:shades{
-            label = string.format("%s %s", entry.colors[1], entry.colors[2]),
-            mode = "pick",
-            colors = { hexToColor(entry.colors[1]), hexToColor(entry.colors[2]) },
-            onclick = function(ev)
-                if ev.button == MouseButton.RIGHT then
-                    app.bgColor = ev.color
-                else
-                    app.fgColor = ev.color
-                end
-            end,
-        }
+    else
+        M.addPairList(dlg, similarColors)
     end
 
     dlg:separator()
