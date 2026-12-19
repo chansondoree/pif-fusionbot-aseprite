@@ -336,41 +336,78 @@ if not app.sprite then
     return
 end
 
--- Returns the list of canvas hex colors and the sorted list of similar pairs
+-- Returns the list of canvas RGB hex colors, the sorted list of similar pairs
+-- and the transparency stats from getRGBColorListFromSprite. Like the Python
+-- bot, similarity is skipped (pairs = nil) when the RGBA color count is over
+-- the refused limit.
 function M.getSimilarColors()
-    local colorCounts = M.getRGBColorListFromSprite()
+    local colorCounts, stats = M.getRGBColorListFromSprite()
     local hexColorList = {}
     for hexColor, _ in pairs(colorCounts) do
         table.insert(hexColorList, hexColor)
     end
     table.sort(hexColorList)
+    if stats.rgbaColorCount > REFUSED_COLOR_LIMIT then
+        return hexColorList, nil, stats
+    end
     local similar_color_dict = M.get_similar_color_dict(hexColorList)
     local sorted_similar_colors = M.sort_color_dict(similar_color_dict)
-    do return hexColorList, sorted_similar_colors end
+    do return hexColorList, sorted_similar_colors, stats end
 end
 
+-- Returns the number of similar pairs, or -1 if similarity was skipped
 function M.getSimilarity()
     local _, sorted_similar_colors = M.getSimilarColors()
+    if not sorted_similar_colors then return -1 end
     do return #sorted_similar_colors end
 end
 
--- Returns a table mapping hex code -> pixel count.
+-- Returns a table mapping RGB hex code -> pixel count, plus a stats table:
+--   rgbaColorCount        distinct RGBA values with alpha > 0 (what the bot's
+--                         color limits count: same RGB at two alphas = 2)
+--   semiTransparentColors distinct RGBA values with 0 < alpha < 255, not
+--                         counting pure black RGB (mirrors the bot's quirk)
+--   semiTransparentPixels pixels with 0 < alpha < 255
+--   hasTransparency       true if any pixel is fully transparent
 -- Reads the flattened canvas of the current frame (visible layers only, with
 -- opacity and blend modes applied), so it can differ from the palette.
 function M.getRGBColorListFromSprite()
     local sprite = app.sprite
+    local pc = app.pixelColor
     local paletteColors = {}
+    local rgbaSeen = {}
+    local stats = {
+        rgbaColorCount = 0,
+        semiTransparentColors = 0,
+        semiTransparentPixels = 0,
+        hasTransparency = false,
+    }
     local image = Image(sprite.width, sprite.height, ColorMode.RGB)
     image:drawSprite(sprite, app.frame or 1)
     for it in image:pixels() do
         local pixelValue = it() -- get pixel
+        local alpha = pc.rgbaA(pixelValue)
 
-        if app.pixelColor.rgbaA(pixelValue) > 0 then --if not a blank pixel
-            local color = M.RGBToHexCode(app.pixelColor.rgbaR(pixelValue), app.pixelColor.rgbaG(pixelValue), app.pixelColor.rgbaB(pixelValue))
+        if alpha == 0 then
+            stats.hasTransparency = true
+        else
+            local r, g, b = pc.rgbaR(pixelValue), pc.rgbaG(pixelValue), pc.rgbaB(pixelValue)
+            local color = M.RGBToHexCode(r, g, b)
             paletteColors[color] = (paletteColors[color] or 0) + 1
+
+            if not rgbaSeen[pixelValue] then
+                rgbaSeen[pixelValue] = true
+                stats.rgbaColorCount = stats.rgbaColorCount + 1
+                if alpha < 255 and r + g + b > 0 then
+                    stats.semiTransparentColors = stats.semiTransparentColors + 1
+                end
+            end
+            if alpha < 255 then
+                stats.semiTransparentPixels = stats.semiTransparentPixels + 1
+            end
         end
     end
-    do return paletteColors end
+    do return paletteColors, stats end
 end
 
 -- Takes a list of hex codes; returns a table mapping "hexA|hexB" -> {colors = {hexA, hexB}, delta = color_delta}
@@ -378,11 +415,16 @@ function M.get_similar_color_dict(hex_color_list)
     local color_dict = {}
     for _, color_a in ipairs(hex_color_list) do
         for _, color_b in ipairs(hex_color_list) do
-            -- Only compare each unordered pair once (stands in for Python's frozenset key)
-            if color_a < color_b then
+            -- CMC is asymmetric (it uses color_a as the reference), so like the
+            -- Python bot compare both orders; a pair counts once (stands in for
+            -- Python's frozenset key) if either order is similar, keeping the
+            -- delta of the last similar order, as Python's dict overwrite does.
+            if color_a ~= color_b then
                 local color_delta = M.getColorDelta(M.HexCodeToRGB(color_a), M.HexCodeToRGB(color_b))
                 if M.isSimilar(color_delta) then
-                    color_dict[color_a .. "|" .. color_b] = {colors = {color_a, color_b}, delta = color_delta}
+                    local lo, hi = color_a, color_b
+                    if hi < lo then lo, hi = hi, lo end
+                    color_dict[lo .. "|" .. hi] = {colors = {lo, hi}, delta = color_delta}
                 end
             end
         end
@@ -580,21 +622,49 @@ function M.addPairList(dlg, pairs_list)
 end
 
 function M.showSimilarityDialog()
-    local hexColorList, similarColors = M.getSimilarColors()
+    local _, similarColors, stats = M.getSimilarColors()
 
     local dlg = Dialog{ title = "PIF Fusion Bot: Color Similarity" }
 
-    local colorSummary = string.format("%d (%s)", #hexColorList,
-        getStatus(#hexColorList, CONTROVERSIAL_COLOR_LIMIT, REFUSED_COLOR_LIMIT))
-    local pairSummary = string.format("%d (%s)", #similarColors,
-        getStatus(#similarColors, CONTROVERSIAL_SIMILARITY_LIMIT, REFUSED_SIMILARITY_LIMIT))
     -- No label= on any widget: a labeled widget makes the dialog reserve a
     -- left column, which would indent the unlabeled pair-list canvas.
-    dlg:label{ text = "Canvas colors: " .. colorSummary }
-    dlg:label{ text = "Similar pairs: " .. pairSummary }
+
+    local lines = {}
+
+    -- Color limits count distinct RGBA values, as the Python bot does
+    table.insert(lines, string.format("Canvas colors: %d (%s)", stats.rgbaColorCount,
+        getStatus(stats.rgbaColorCount, CONTROVERSIAL_COLOR_LIMIT, REFUSED_COLOR_LIMIT)))
+    if stats.semiTransparentColors > 0 then
+        table.insert(lines, string.format("Semi transparent colors: %d", stats.semiTransparentColors))
+    end
+
+    if similarColors then
+        table.insert(lines, string.format("Similar pairs: %d (%s)", #similarColors,
+            getStatus(#similarColors, CONTROVERSIAL_SIMILARITY_LIMIT, REFUSED_SIMILARITY_LIMIT)))
+    else
+        table.insert(lines, "Similar pairs: skipped (too many colors)")
+    end
+
+    if stats.semiTransparentPixels > 0 then
+        table.insert(lines, string.format("Semi transparent pixels: %d (Controversial)",
+            stats.semiTransparentPixels))
+    else
+        table.insert(lines, "Semi transparent pixels: 0 (OK)")
+    end
+    if not stats.hasTransparency then
+        table.insert(lines, "Missing transparency (Refused)")
+    end
+
+    -- Unlabeled widgets share a row until newrow() is called
+    for _, line in ipairs(lines) do
+        dlg:label{ text = line }
+        dlg:newrow()
+    end
 
     dlg:separator{ text = "Similar color pairs (click a swatch to pick it)" }
-    if #similarColors == 0 then
+    if not similarColors then
+        dlg:label{ text = "Too many colors to check similarity." }
+    elseif #similarColors == 0 then
         dlg:label{ text = "No similar colors found." }
     else
         local shown = {}
