@@ -446,6 +446,7 @@ local LIST_VISIBLE_ROWS = 12
 local LIST_WIDTH = 300
 local SWATCH_SIZE = 14
 local SCROLLBAR_WIDTH = 8
+local MAX_PAIRS_SHOWN = 30
 
 local function getStatus(count, controversialLimit, refusedLimit)
     if count > refusedLimit then
@@ -461,7 +462,7 @@ local function hexToColor(hexCode)
     return Color{ r = rgb[1], g = rgb[2], b = rgb[3] }
 end
 
--- Draws all similar pairs in a canvas that scrolls with the mouse wheel or
+-- Draws the given pairs in a canvas that scrolls with the mouse wheel or
 -- by dragging the scrollbar. Left-click a swatch to set the foreground
 -- color, right-click to set the background color.
 function M.addPairList(dlg, pairs_list)
@@ -581,24 +582,29 @@ end
 function M.showSimilarityDialog()
     local hexColorList, similarColors = M.getSimilarColors()
 
-    local dlg = Dialog{ title = "Fusion Bot: Color Similarity" }
+    local dlg = Dialog{ title = "PIF Fusion Bot: Color Similarity" }
 
-    dlg:label{
-        label = "Canvas colors",
-        text = string.format("%d (%s)", #hexColorList,
-            getStatus(#hexColorList, CONTROVERSIAL_COLOR_LIMIT, REFUSED_COLOR_LIMIT)),
-    }
-    dlg:label{
-        label = "Similar pairs",
-        text = string.format("%d (%s)", #similarColors,
-            getStatus(#similarColors, CONTROVERSIAL_SIMILARITY_LIMIT, REFUSED_SIMILARITY_LIMIT)),
-    }
+    local colorSummary = string.format("%d (%s)", #hexColorList,
+        getStatus(#hexColorList, CONTROVERSIAL_COLOR_LIMIT, REFUSED_COLOR_LIMIT))
+    local pairSummary = string.format("%d (%s)", #similarColors,
+        getStatus(#similarColors, CONTROVERSIAL_SIMILARITY_LIMIT, REFUSED_SIMILARITY_LIMIT))
+    -- No label= on any widget: a labeled widget makes the dialog reserve a
+    -- left column, which would indent the unlabeled pair-list canvas.
+    dlg:label{ text = "Canvas colors: " .. colorSummary }
+    dlg:label{ text = "Similar pairs: " .. pairSummary }
 
     dlg:separator{ text = "Similar color pairs (click a swatch to pick it)" }
     if #similarColors == 0 then
         dlg:label{ text = "No similar colors found." }
     else
-        M.addPairList(dlg, similarColors)
+        local shown = {}
+        for i = 1, math.min(#similarColors, MAX_PAIRS_SHOWN) do
+            shown[i] = similarColors[i]
+        end
+        M.addPairList(dlg, shown)
+        if #similarColors > MAX_PAIRS_SHOWN then
+            dlg:label{ text = string.format("...and %d more", #similarColors - MAX_PAIRS_SHOWN) }
+        end
     end
 
     dlg:separator()
